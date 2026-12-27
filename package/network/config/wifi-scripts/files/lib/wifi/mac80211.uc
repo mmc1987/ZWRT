@@ -102,6 +102,17 @@ for (let phy_name, phy in board.wlan) {
 			id += `\nset ${s}.radio='${radio.index}'`;
 
 		let default_ssid = `ZWRT-${uc(band_name)}`;
+		let default_enc = encryption;
+		let default_key = "";
+		if (band_name == '2g') {
+			default_ssid = 'ASUS';
+			default_enc = 'psk2';
+			default_key = '__WIFI_KEY__';
+		} else if (band_name == '5g') {
+			default_ssid = 'ASUS_5G';
+			default_enc = 'psk2';
+			default_key = '__WIFI_KEY__';
+		}
 
 		print(`set ${s}=wifi-device
 set ${s}.type='mac80211'
@@ -117,8 +128,8 @@ set ${si}.device='${name}'
 set ${si}.network='lan'
 set ${si}.mode='ap'
 set ${si}.ssid='${defaults?.ssid || default_ssid}'
-set ${si}.encryption='${defaults?.encryption || encryption}'
-set ${si}.key='${defaults?.key || ""}'
+set ${si}.encryption='${defaults?.encryption || default_enc}'
+set ${si}.key='${defaults?.key || default_key}'
 set ${si}.disabled='0'
 
 `);
