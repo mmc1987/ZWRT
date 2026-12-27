@@ -47,6 +47,26 @@ jobs:
           fetch-depth: 1
           submodules: false
 
+      - name: Inject Wi-Fi default key from repository secret
+        env:
+          WIFI_KEY: ${{ secrets.WIFI_KEY }}
+        run: |
+          if [ -z "$WIFI_KEY" ]; then
+            echo "::error::GitHub Actions secret WIFI_KEY is not set (repo Settings -> Secrets and variables -> Actions)"
+            exit 1
+          fi
+          python3 - "$WIFI_KEY" <<'PY'
+          import sys, pathlib
+          key = sys.argv[1]
+          p = pathlib.Path("package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc")
+          s = p.read_text()
+          if "__WIFI_KEY__" not in s:
+              raise SystemExit("placeholder __WIFI_KEY__ not found in mac80211.uc")
+          p.write_text(s.replace("__WIFI_KEY__", key))
+          print("wifi default key injected (%d chars)" % len(key))
+          PY
+          grep -nE "default_ssid = 'ASUS|default_enc = 'psk2'" package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc
+
       - name: Install build dependencies
         run: |
           PKGS="ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
