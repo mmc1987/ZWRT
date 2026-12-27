@@ -1,0 +1,125 @@
+name: Build ZWRT F7615UV3b
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "ZWRT git ref to build (branch / tag / commit)"
+        required: true
+        default: "next"
+      skip_upload:
+        description: "Skip artifact upload"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zwrt-build-f7615uv3b-${{ inputs.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build zte_f7615uv3b (${{ inputs.ref }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      DEBIAN_FRONTEND: noninteractive
+
+    steps:
+      - name: Free disk space on runner
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: Checkout fork at ${{ inputs.ref }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+          submodules: false
+
+      - name: Install build dependencies
+        run: |
+          PKGS="ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd"
+          sudo apt-get update
+          if ! sudo apt-get install -y $PKGS; then
+            echo "::warning::bulk apt install failed, falling back to per-package install"
+            for p in $PKGS; do
+              sudo apt-get install -y "$p" || echo "::warning::package not installed: $p"
+            done
+          fi
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure target (ZTE ZXHN F7615UV3b)
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615uv3b=y
+          EOF
+          make defconfig
+          echo "--- selected target lines ---"
+          grep -E "CONFIG_TARGET_zte|DEVICE_zte_f7615uv3b" .config
+
+      - name: Cache download directory (dl)
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: zwrt-dl-${{ inputs.ref }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-dl-${{ inputs.ref }}-
+            zwrt-dl-
+
+      - name: Download source tarballs
+        run: make download -j"$(nproc)"
+
+      - name: Compile firmware
+        run: make -j"$(nproc)"
+
+      - name: Summarize outputs
+        if: always()
+        run: |
+          {
+            echo "## ZWRT F7615UV3b build"
+            echo ""
+            echo "- ref: \`${{ inputs.ref }}\`"
+            echo "- commit: \`$(git rev-parse HEAD 2>/dev/null || echo unknown)\`"
+            echo ""
+            echo "### Output files"
+            echo '```'
+            ls -lh bin/targets/zte/zx279133/ 2>/dev/null || echo "(no output dir)"
+            echo ""
+            sha256sum bin/targets/zte/zx279133/* 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware artifacts
+        if: ${{ !inputs.skip_upload }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-zte_f7615uv3b-${{ inputs.ref }}-${{ github.run_number }}
+          path: |
+            bin/targets/zte/zx279133/*zte_f7615uv3b*
+            bin/targets/zte/zx279133/sha256sums
+          if-no-files-found: error
+          retention-days: 14
