@@ -409,8 +409,23 @@ static bool check_fttrd_master_active(const struct zmesh_fttr_adopt_ctx *fc)
 			(void)extract_json_uint(g_pond_resp, "online_count", &online);
 			return laser_on || online > 0UL;
 		}
+		mk_path(fc, path, sizeof(path), "/sys/class/net/fttr0");
+		if (access(path, F_OK) == 0 &&
+		    read_uci_option(fc, "/etc/config/zte_fttr", "enabled", buf, sizeof(buf)) &&
+		    zmesh_uci_opt_true(buf))
+			return true;
 		return false;
 	}
+
+	/*
+	 * Boot-order guard (zmesh-agent START=86 vs zte-fttrd START=92): if
+	 * fttr0 hardware is present and zte_fttr is enabled in UCI, yield
+	 * immediately even before zte-fttrd brings up the laser/ubus service.
+	 */
+	if (access("/sys/class/net/fttr0", F_OK) == 0 &&
+	    read_uci_option(fc, "/etc/config/zte_fttr", "enabled", buf, sizeof(buf)) &&
+	    zmesh_uci_opt_true(buf))
+		return true;
 
 	/* Live board: fast check if fttr0 has no carrier (down/absent) -> cannot be active Master */
 	if (!read_line_file("/sys/class/net/fttr0/carrier", buf, sizeof(buf)) || buf[0] != '1')
@@ -457,9 +472,15 @@ bool zmesh_fttr_should_yield(const struct zmesh_fttr_adopt_ctx *fc,
 
 	/* 1. Explicit user-disabled zmesh ALWAYS yields (even if previously adopted) */
 	if (read_mesh_option(fc, "user_disabled", en, sizeof(en)) &&
-	    strcmp(en, "1") == 0) {
+	    zmesh_uci_opt_true(en)) {
 		if (reason_out && reason_sz > 0U)
 			(void)snprintf(reason_out, reason_sz, "local zmesh user_disabled=1");
+		return true;
+	}
+	if (read_mesh_option(fc, "agent_disabled", en, sizeof(en)) &&
+	    zmesh_uci_opt_true(en)) {
+		if (reason_out && reason_sz > 0U)
+			(void)snprintf(reason_out, reason_sz, "local zmesh agent_disabled=1");
 		return true;
 	}
 	/*
@@ -596,12 +617,6 @@ static bool uci_false(const char *v)
 {
 	return strcmp(v, "0") == 0 || strcasecmp(v, "no") == 0 || strcasecmp(v, "off") == 0 ||
 	       strcasecmp(v, "false") == 0 || strcasecmp(v, "disabled") == 0;
-}
-
-static bool uci_true(const char *v)
-{
-	return strcmp(v, "1") == 0 || strcasecmp(v, "yes") == 0 || strcasecmp(v, "on") == 0 ||
-	       strcasecmp(v, "true") == 0 || strcasecmp(v, "enabled") == 0;
 }
 
 static void uci_unquote(char *s)
@@ -777,7 +792,7 @@ static bool scan_net_config(const struct zmesh_fttr_adopt_ctx *fc, const char *d
 			else if (strcmp(t2, "ifname") == 0)
 				(void)snprintf(difname, sizeof(difname), "%.31s", rest);
 			else if ((strcmp(t2, "zte_pon_mgmt") == 0 ||
-				  strcmp(t2, "zte_fttr_mgmt") == 0) && uci_true(rest))
+				  strcmp(t2, "zte_fttr_mgmt") == 0) && zmesh_uci_opt_true(rest))
 				dev_mgmt = true;
 			continue;
 		}
@@ -791,10 +806,10 @@ static bool scan_net_config(const struct zmesh_fttr_adopt_ctx *fc, const char *d
 		else if ((strcmp(t2, "auto") == 0 || strcmp(t2, "defaultroute") == 0) &&
 			 uci_false(rest))
 			cur->off = true;
-		else if (strcmp(t2, "disabled") == 0 && uci_true(rest))
+		else if (strcmp(t2, "disabled") == 0 && zmesh_uci_opt_true(rest))
 			cur->off = true;
 		else if ((strcmp(t2, "zte_pon_mgmt") == 0 ||
-			  strcmp(t2, "zte_fttr_mgmt") == 0) && uci_true(rest))
+			  strcmp(t2, "zte_fttr_mgmt") == 0) && zmesh_uci_opt_true(rest))
 			cur->mgmt = true;
 	}
 	fclose(fp);
@@ -844,7 +859,7 @@ bool zmesh_fttr_check_l2(const struct zmesh_fttr_adopt_ctx *fc,
 		return false;
 	}
 	if (read_mesh_option(fc, "user_disabled", val, sizeof(val)) &&
-	    strcmp(val, "1") == 0) {
+	    zmesh_uci_opt_true(val)) {
 		if (reason_out && reason_sz > 0U)
 			(void)snprintf(reason_out, reason_sz, "user_disabled=1");
 		return false;
@@ -1473,6 +1488,30 @@ void zmesh_fttr_populate_sn(const struct zmesh_fttr_adopt_ctx *fc,
 	(void)zmesh_fttr_check_l1(fc, &info);
 	if (info.onu_sn[0])
 		(void)snprintf(ag->gpon_sn, sizeof(ag->gpon_sn), "%.23s", info.onu_sn);
+}
+
+bool zmesh_fttr_yield_tick(struct zmesh_fttr_adopt_ctx *fc, uint64_t now_ms)
+{
+	char reason[96];
+
+	if (!fc)
+		return false;
+	if (fc->last_eval_ms != 0ULL && now_ms < fc->last_eval_ms + 3000ULL)
+		return fc->state == ZMESH_FTTR_ST_YIELDED;
+	fc->last_eval_ms = now_ms;
+
+	reason[0] = '\0';
+	if (zmesh_fttr_should_yield(fc, reason, sizeof(reason))) {
+		zmesh_fttr_adopt_close(fc);
+		fc->state = ZMESH_FTTR_ST_YIELDED;
+		(void)snprintf(fc->last_reason, sizeof(fc->last_reason), "%s", reason);
+		return true;
+	}
+	if (fc->state == ZMESH_FTTR_ST_YIELDED) {
+		fc->state = ZMESH_FTTR_ST_IDLE;
+		fc->last_reason[0] = '\0';
+	}
+	return false;
 }
 
 void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,

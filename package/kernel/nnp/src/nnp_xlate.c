@@ -541,7 +541,7 @@ xl_prepare_nh_pon(const struct nnp_driver *drv,
 	nh->pon_uplink = 1U;
 	if (nh->dst_port6 == 0U)
 		nh->dst_port6 = drv->pon_hw_port;
-	if (nh->pon_gem_id == 0U) {
+	if (nh->pon_gem_id == 0U && !nh->pon_llid0) {
 		rc = nnp_pon_lookup_gem_by_vlan(drv, vid12, &gem, &qid9);
 		if (rc != 0)
 			return rc;
@@ -755,7 +755,7 @@ nnp_xlate_upsert_pair(struct nnp_driver *drv,
 	if (!drv || !mgr || !spec)
 		return -EINVAL;
 	if (!drv->fw_loaded ||
-	    drv->manifest.hdr.abi_minor < NNP_ABI_MINOR_XLATE ||
+	    drv->manifest.hdr.abi_minor != NNP_ABI_MINOR ||
 	    !drv->zcam_ledger.sdt_bound[NNP_SDT10_XLATE46_FLOW_SDT_NO] ||
 	    !drv->zcam_ledger.sdt_bound[NNP_SDT9_IPV6_NAPT66_SDT_NO] ||
 	    ((drv->manifest.hdr.supported_feature_mask &
@@ -1049,7 +1049,7 @@ nnp_xlate_upsert_46_only(struct nnp_driver *drv,
 	if (!drv || !mgr || !s46 || !nh_v6_egress)
 		return -EINVAL;
 	if (!drv->fw_loaded ||
-	    drv->manifest.hdr.abi_minor < NNP_ABI_MINOR_XLATE ||
+	    drv->manifest.hdr.abi_minor != NNP_ABI_MINOR ||
 	    !drv->zcam_ledger.sdt_bound[NNP_SDT10_XLATE46_FLOW_SDT_NO]) {
 		mgr->rejected_eopnotsupp++;
 		return -EOPNOTSUPP;
@@ -1179,7 +1179,7 @@ nnp_xlate_upsert_64_only(struct nnp_driver *drv,
 	if (!drv || !mgr || !s64 || !nh_v4_egress)
 		return -EINVAL;
 	if (!drv->fw_loaded ||
-	    drv->manifest.hdr.abi_minor < NNP_ABI_MINOR_XLATE ||
+	    drv->manifest.hdr.abi_minor != NNP_ABI_MINOR ||
 	    !drv->zcam_ledger.sdt_bound[NNP_SDT9_IPV6_NAPT66_SDT_NO]) {
 		mgr->rejected_eopnotsupp++;
 		return -EOPNOTSUPP;

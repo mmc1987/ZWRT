@@ -132,8 +132,8 @@ struct owrt_btm_srv {
 	bool            force_cli_fallback;
 	unsigned        ubus_btm_calls;
 	unsigned        cli_btm_calls;
-	char            last_ubus_body[1024];
-	char            last_cli_body[1024];
+	char            last_ubus_body[4096];
+	char            last_cli_body[4096];
 };
 
 static int matrix_twin_dial_ubus(const char *host, uint16_t port, void *ctx)
@@ -297,7 +297,7 @@ static void test_m4_r1_r2_seven_protocol_matrix(void)
 	int hapd_cmd_sv[2], hapd_ev_sv[2], am_disc_sv[2], am_cm_sv[2];
 	struct owrt_btm_srv ow_srv;
 	pthread_t ow_tid;
-	char resp[1024], req_json[256];
+	char resp[2048], req_json[256];
 
 	assert(st != NULL);
 	zmeshd_ir_register_builtins(&st->ir);
@@ -486,6 +486,50 @@ static void test_m4_r1_r2_seven_protocol_matrix(void)
 		assert(strstr(hc.rx, "BSS_TM_REQ aa:bb:cc:00:00:10 disassoc_imminent=0 disassoc_timer=0") != NULL);
 		/* Top-3 candidates present */
 		assert(strstr(hc.rx, "neighbor=02:60:00:00:50:06,") != NULL);
+		assert(strstr(hc.rx, ",118,60,14,0301ff neighbor="));
+		assert(strstr(hc.rx, ",0301c8 neighbor="));
+		assert(strstr(hc.rx, ",030196"));
+	}
+
+	/* Preserve a zero preference and a short NR without synthesizing a tail. */
+	{
+		struct zmesh_roam_req_ir req = {
+			.steer_flags = ZMESH_STEER_F_SOFT, .cand_count = 2U,
+			.cand_nr_hex = { "0201020304058658000073240e030100",
+					 "0201020304068648000051060e" }
+		};
+		struct hapd_oneshot_ctx hc = { .fd = hapd_cmd_sv[1] };
+		pthread_t hth;
+		struct pollfd pfd = { .fd = hc.fd, .events = POLLIN };
+
+		memcpy(req.sta_mac, sta_local, 6U);
+		memcpy(req.src_bssid, local_5g_bss, 6U);
+		assert(pthread_create(&hth, NULL, hapd_oneshot_main, &hc) == 0);
+		assert(zmeshd_local_hapd_send_btm(&st->local_hapd, &req) == ZMESH_OK);
+		pthread_join(hth, NULL);
+		assert(!strcmp(hc.rx,
+			       "BSS_TM_REQ aa:bb:cc:00:00:10 disassoc_imminent=0 disassoc_timer=0 abridged=1 pref=1"
+			       " neighbor=02:01:02:03:04:05,0x00005886,115,36,14,030100"
+			       " neighbor=02:01:02:03:04:06,0x00004886,81,6,14"));
+
+		/* A malformed second candidate must not send a partial hard steer. */
+		req.steer_flags = ZMESH_STEER_F_HARD;
+		req.cand_nr_hex[1][11] = '"';
+		assert(zmeshd_local_hapd_send_btm(&st->local_hapd, &req) == ZMESH_ERR_INVAL);
+		memset(req.cand_nr_hex[1], 'a', sizeof(req.cand_nr_hex[1]));
+		assert(zmeshd_local_hapd_send_btm(&st->local_hapd, &req) == ZMESH_ERR_INVAL);
+		req.cand_count = 0U;
+		assert(zmeshd_local_hapd_send_btm(&st->local_hapd, &req) == ZMESH_ERR_INVAL);
+		assert(poll(&pfd, 1U, 0) == 0);
+
+		req.steer_flags = ZMESH_STEER_F_SOFT;
+		memcpy(req.dst_bssid, bss_ow_2g, 6U);
+		req.dst_channel = 6U;
+		req.dst_op_class = 83U;
+		assert(pthread_create(&hth, NULL, hapd_oneshot_main, &hc) == 0);
+		assert(zmeshd_local_hapd_send_btm(&st->local_hapd, &req) == ZMESH_OK);
+		pthread_join(hth, NULL);
+		assert(strstr(hc.rx, "neighbor=02:50:00:00:24:05,0x00004886,83,6,14"));
 	}
 
 	/* ---- M4-R1c & M4-R2b: Steer STA on zte_oem -> ONLY zte_oem gets 1 packet, Mode=0xA0, TargetCnt=1 ---- */
@@ -704,6 +748,12 @@ static void test_m4_r1_r2_seven_protocol_matrix(void)
 		assert(strstr(ow_srv.last_ubus_body, "\"disassociation_imminent\":false") != NULL);
 		assert(strstr(ow_srv.last_ubus_body, "\"neighbors\":[\"020000005001") != NULL);
 		assert(strstr(ow_srv.last_cli_body, "\"disassoc_imminent=0\"") != NULL);
+		assert(strstr(ow_srv.last_ubus_body, "0301ff\",\""));
+		assert(strstr(ow_srv.last_ubus_body, "0301c8\",\""));
+		assert(strstr(ow_srv.last_ubus_body, "030196\"]"));
+		assert(strstr(ow_srv.last_cli_body, ",115,36,14,0301ff\",\"neighbor="));
+		assert(strstr(ow_srv.last_cli_body, ",0301c8\",\"neighbor="));
+		assert(strstr(ow_srv.last_cli_body, ",030196\"]"));
 		pthread_mutex_unlock(&ow_srv.lock);
 	}
 
@@ -1369,6 +1419,146 @@ static void test_hostapd_lines(void)
 	printf("[PASS] beacon request and reports of hostapd\n");
 }
 
+static void test_btm_capability_known_gate(struct zmeshd_roam_engine *eng)
+{
+	struct zmesh_roam_cand_bss c[4];
+	struct zmesh_sta_track_entry *e;
+	struct zmesh_client_ir cli;
+	char buf[256];
+	const uint64_t t = 1000000ULL;
+	const char *js = "{\"client_pins\": [{\"mac\": \"10:09:09:09:09:09\", \"node\": \"%s\", \"band\": \"\"}]}";
+
+	/* 1. Positively known unsupported + scheduled soft BTM -> gate it. */
+	e = meas_setup(eng, c, 1U, -80, t);
+	g_meas.refuse = true;
+	e->cap_flags = (uint8_t)((e->cap_flags & ~ZMESH_STA_CAP_BTM) | ZMESH_STA_CAP_BTM_KNOWN);
+	assert(meas_tick(eng, c, true, t) == 0U);
+
+	/* 2. Known supported + soft BTM -> allowed. */
+	e = meas_setup(eng, c, 1U, -80, t);
+	g_meas.refuse = true;
+	e->cap_flags = (uint8_t)(e->cap_flags | ZMESH_STA_CAP_BTM_KNOWN | ZMESH_STA_CAP_BTM);
+	assert(meas_tick(eng, c, true, t) == 1U);
+	assert(eng->plan_scratch[0].req.steer_flags == ZMESH_STEER_F_SOFT);
+
+	/* 3. Unknown capability (old agent without STA_CAPS) + soft BTM -> allowed. */
+	e = meas_setup(eng, c, 1U, -80, t);
+	g_meas.refuse = true;
+	e->cap_flags = (uint8_t)(e->cap_flags & ~(ZMESH_STA_CAP_BTM_KNOWN | ZMESH_STA_CAP_BTM));
+	assert(meas_tick(eng, c, true, t) == 1U);
+	assert(eng->plan_scratch[0].req.steer_flags == ZMESH_STEER_F_SOFT);
+
+	/* 4a. Known unsupported + explicit pin move -> allowed. */
+	e = meas_setup(eng, c, 1U, -50, t);
+	eng->meas_req = NULL;
+	(void)snprintf(buf, sizeof(buf), js, "02:02:00:00:00:00");
+	load_client_pins(eng, buf);
+	e->cap_flags = (uint8_t)((e->cap_flags & ~ZMESH_STA_CAP_BTM) | ZMESH_STA_CAP_BTM_KNOWN);
+	assert(meas_tick(eng, c, false, t) == 1U);
+
+	/* 4b. Known unsupported + hard BTM (<= -84 dBm critical low) -> allowed. */
+	e = meas_setup(eng, c, 1U, -88, t);
+	e->cap_flags = (uint8_t)((e->cap_flags & ~ZMESH_STA_CAP_BTM) | ZMESH_STA_CAP_BTM_KNOWN);
+	assert(meas_tick(eng, c, true, t) == 0U);
+	assert(meas_tick(eng, c, true, t + 1000ULL) == 0U);
+	assert(meas_tick(eng, c, true, t + 2000ULL) == 0U);
+	zmeshd_roam_on_beacon_report(eng, g_sta, 2U, 0U, g_bss[3], 90U, t + 2500ULL);
+	assert(meas_tick(eng, c, true, t + 3000ULL) == 1U);
+	assert(eng->plan_scratch[0].req.steer_flags == ZMESH_STEER_F_HARD);
+
+	/* observe_sta keeps the three states distinct and lets a later positive
+	 * report clear a stale supported bit. */
+	zmeshd_roam_init(eng);
+	memset(&cli, 0, sizeof(cli));
+	memcpy(cli.mac, g_sta, 6U);
+	(void)snprintf(cli.conn_type, sizeof(cli.conn_type), "wifi");
+	(void)snprintf(cli.band, sizeof(cli.band), "5G");
+	cli.source_bit = ZMESH_CLI_SRC_LOCAL_HAPD;
+	cli.signal_dbm = -60;
+	cli.btm_cap_known = true;
+	cli.btm_capable = false;
+	e = zmeshd_roam_observe_sta(eng, g_al[0], 0, &cli, -78, -74, t);
+	assert(e && (e->cap_flags & ZMESH_STA_CAP_BTM_KNOWN) &&
+	       !(e->cap_flags & ZMESH_STA_CAP_BTM));
+	cli.btm_capable = true;
+	e = zmeshd_roam_observe_sta(eng, g_al[0], 0, &cli, -78, -74, t + 1000ULL);
+	assert(e && (e->cap_flags & ZMESH_STA_CAP_BTM));
+	cli.btm_capable = false;
+	e = zmeshd_roam_observe_sta(eng, g_al[0], 0, &cli, -78, -74, t + 2000ULL);
+	assert(e && (e->cap_flags & ZMESH_STA_CAP_BTM_KNOWN) &&
+	       !(e->cap_flags & ZMESH_STA_CAP_BTM));
+	/* Late report from the old AP inside the 6 s post-roam guard must not
+	 * clear BTM or pollute RRM on the new AP; same-owner updates apply at once
+	 * and old-AP reports resume normal processing at 6000 ms. */
+	zmeshd_roam_init(eng);
+	memset(&cli, 0, sizeof(cli));
+	memcpy(cli.mac, g_sta, 6U);
+	memcpy(cli.bssid, g_bss[1], 6U);
+	(void)snprintf(cli.conn_type, sizeof(cli.conn_type), "wifi");
+	(void)snprintf(cli.band, sizeof(cli.band), "5G");
+	cli.source_bit = ZMESH_CLI_SRC_1905_METRICS;
+	cli.signal_dbm = -86;
+	cli.btm_cap_known = true;
+	cli.btm_capable = false;
+	cli.rrm_capable = false;
+	e = zmeshd_roam_observe_sta(eng, g_al[0], 0, &cli, -78, -74, t);
+	assert(e && memcmp(e->owner_al, g_al[0], 6U) == 0);
+
+	memcpy(cli.bssid, g_bss[3], 6U);
+	cli.signal_dbm = -60;
+	cli.btm_capable = true;
+	cli.rrm_capable = false;
+	e = zmeshd_roam_observe_sta(eng, g_al[1], 0, &cli, -78, -74, t + 1000ULL);
+	assert(e && memcmp(e->owner_al, g_al[1], 6U) == 0 &&
+	       memcmp(e->bssid, g_bss[3], 6U) == 0 &&
+	       (e->cap_flags & ZMESH_STA_CAP_BTM_KNOWN) != 0U &&
+	       (e->cap_flags & ZMESH_STA_CAP_BTM) != 0U &&
+	       (e->cap_flags & ZMESH_STA_CAP_RRM) == 0U);
+
+	/* +500 ms: stale old-AP report rejected before cap_flags update. */
+	memcpy(cli.bssid, g_bss[1], 6U);
+	cli.signal_dbm = -86;
+	cli.btm_capable = false;
+	cli.rrm_capable = true;
+	e = zmeshd_roam_observe_sta(eng, g_al[0], 0, &cli, -78, -74, t + 1500ULL);
+	assert(e && memcmp(e->owner_al, g_al[1], 6U) == 0 &&
+	       memcmp(e->bssid, g_bss[3], 6U) == 0 &&
+	       zmeshd_roam_smoothed_dbm(e) == -60 &&
+	       (e->cap_flags & ZMESH_STA_CAP_BTM_KNOWN) != 0U &&
+	       (e->cap_flags & ZMESH_STA_CAP_BTM) != 0U &&
+	       (e->cap_flags & ZMESH_STA_CAP_RRM) == 0U);
+
+	/* +1000 ms: same owner updates capability immediately. */
+	memcpy(cli.bssid, g_bss[3], 6U);
+	cli.signal_dbm = -60;
+	cli.btm_capable = false;
+	cli.rrm_capable = false;
+	e = zmeshd_roam_observe_sta(eng, g_al[1], 0, &cli, -78, -74, t + 2000ULL);
+	assert(e && (e->cap_flags & ZMESH_STA_CAP_BTM_KNOWN) != 0U &&
+	       (e->cap_flags & ZMESH_STA_CAP_BTM) == 0U);
+	cli.btm_capable = true;
+	e = zmeshd_roam_observe_sta(eng, g_al[1], 0, &cli, -78, -74, t + 2100ULL);
+	assert(e && (e->cap_flags & ZMESH_STA_CAP_BTM) != 0U);
+
+	/* +5999 ms: still rejected. */
+	memcpy(cli.bssid, g_bss[1], 6U);
+	cli.signal_dbm = -86;
+	cli.btm_capable = false;
+	cli.rrm_capable = true;
+	e = zmeshd_roam_observe_sta(eng, g_al[0], 0, &cli, -78, -74, t + 6999ULL);
+	assert(e && memcmp(e->owner_al, g_al[1], 6U) == 0 &&
+	       (e->cap_flags & ZMESH_STA_CAP_BTM) != 0U &&
+	       (e->cap_flags & ZMESH_STA_CAP_RRM) == 0U);
+
+	/* +6000 ms: protection window elapsed, old AP accepted and caps updated. */
+	e = zmeshd_roam_observe_sta(eng, g_al[0], 0, &cli, -78, -74, t + 7000ULL);
+	assert(e && memcmp(e->owner_al, g_al[0], 6U) == 0 &&
+	       (e->cap_flags & ZMESH_STA_CAP_BTM_KNOWN) != 0U &&
+	       (e->cap_flags & ZMESH_STA_CAP_BTM) == 0U &&
+	       (e->cap_flags & ZMESH_STA_CAP_RRM) != 0U);
+	printf("[PASS] BTM capability known gate: unsupported/soft blocked, supported/unknown/hard/pin allowed, stale-AP guard preserves cap_flags\n");
+}
+
 static void test_anti_pingpong_and_662e1e4_hardening(struct zmeshd_roam_engine *eng)
 {
 	struct zmesh_roam_cand_bss c[4];
@@ -1446,8 +1636,105 @@ static void test_anti_pingpong_and_662e1e4_hardening(struct zmeshd_roam_engine *
 	printf("[PASS] anti-ping-pong, 662e1e4 hardening, and #627 band-steer backoff verified\n");
 }
 
+/* A second action may arrive before the first ubus reply. Use empty
+ * credentials to drive the actual scheduler without opening a socket. */
+static void test_owrt_inflight_btm(void)
+{
+	const struct zmesh_mod_host_api host = { 0 };
+	const struct zmesh_node_cred cred = { 0 };
+	const char missing[] = "{\"result\":[4]}";
+	const char ok[] = "{\"result\":[0,{\"code\":0,\"stdout\":\"OK\\n\"}]}";
+	struct zmesh_node_ir nd = { .al_mac = { 2, 0, 0, 0, 0, 9 }, .proto_id = "owrt_ubus" };
+	struct owrt_peer *p = get_or_alloc_peer(nd.al_mac);
+	struct zmesh_action_ir act = {
+		.kind = ZMESH_ACT_STEER, .sta_mac = { 2, 0, 0, 0, 0, 1 },
+		.steer_flags = ZMESH_STEER_F_SOFT, .cand_count = 1,
+		.cand_nr_hex = { "0200000050018658000073240e0301ff" }
+	};
+
+	assert(p);
+	strcpy(p->sid, "test-session");
+	assert(owrt_ubus_exec_action(&host, &nd, &act) == ZMESH_OK);
+	p->step = pick_next_step(p, OWRT_STEP_IDLE);
+	assert(p->step == OWRT_STEP_HOSTAPD_ACT);
+	assert(build_ubus_http_req(p, &host, &cred, p->step));
+	assert(strstr(p->tx_buf, "\"bss_transition_request\""));
+
+	act.kind = ZMESH_ACT_KICK;
+	act.sta_mac[5] = 2;
+	assert(owrt_ubus_exec_action(&host, &nd, &act) == ZMESH_OK);
+	handle_rpc_response(p, &host, &cred, &nd, missing, sizeof(missing) - 1U);
+	assert(strstr(p->tx_buf, "\"bss_tm_req\",\"02:00:00:00:00:01\""));
+	assert(strstr(p->tx_buf, "\"disassoc_imminent=0\""));
+	assert(!strstr(p->tx_buf, "deauthenticate") && p->pending_act);
+
+	p->step = OWRT_STEP_HOSTAPD_CLI_ACT;
+	handle_rpc_response(p, &host, &cred, &nd, ok, sizeof(ok) - 1U);
+	assert(!strcmp(nd.tx_status, "steered"));
+	assert(strstr(p->tx_buf, "\"del_client\"") && strstr(p->tx_buf, "02:00:00:00:00:02"));
+	assert(!p->pending_act);
+	wipe_peer(p);
+}
+
+/* The ubus envelope can succeed while hostapd_cli or hostapd refuses. */
+static void test_owrt_cli_status(void)
+{
+	const struct zmesh_mod_host_api host = { 0 };
+	const struct zmesh_node_cred cred = { 0 };
+	struct zmesh_node_ir nd = { .al_mac = { 2, 0, 0, 0, 0, 8 }, .proto_id = "owrt_ubus" };
+	struct owrt_peer *p = get_or_alloc_peer(nd.al_mac);
+	static const char *const failures[] = {
+		"{\"result\":[0,{\"code\":1,\"stdout\":\"OK\\n\"}]}",
+		"{\"result\":[0,{\"code\":0,\"stdout\":\"FAIL\\n\"}]}",
+		"{\"result\":[0,{\"code\":0}]}",
+		"{\"result\":[0,{\"stdout\":\"OK\\n\"}]}",
+		"{\"result\":[0]}",
+		"{\"result\":[4]}"
+	};
+	size_t i;
+
+	assert(p);
+	strcpy(p->sid, "test-session");
+	for (i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
+		p->step = OWRT_STEP_HOSTAPD_CLI_ACT;
+		p->act.is_kick = (i % 2U != 0U);
+		p->relogin_tried = true;
+		p->denied_steps = 1ULL << OWRT_STEP_HOSTAPD_CLI_ACT;
+		strcpy(nd.tx_status, "old");
+		handle_rpc_response(p, &host, &cred, &nd, failures[i], strlen(failures[i]));
+		assert(!strcmp(nd.tx_status, p->act.is_kick ? "kick_failed" : "steer_failed"));
+		/* A successful file.exec has already authenticated this session. */
+		if (i + 1U < sizeof(failures) / sizeof(failures[0]))
+			assert(!p->relogin_tried && !p->denied_steps);
+	}
+	wipe_peer(p);
+}
+
+static void test_owrt_act_waits_for_confirm(void)
+{
+	const struct zmesh_mod_host_api host = { .now_ms = 1000ULL };
+	struct zmesh_node_ir nd = { .al_mac = { 2, 0, 0, 0, 0, 7 }, .proto_id = "owrt_ubus" };
+	struct owrt_peer *p = get_or_alloc_peer(nd.al_mac);
+	struct zmesh_action_ir act = { .kind = ZMESH_ACT_KICK, .sta_mac = { 2, 0, 0, 0, 0, 1 } };
+
+	assert(p);
+	strcpy(p->sid, "test-session");
+	p->pending_confirm = true;
+	p->next_allowed_ms = host.now_ms + 2500ULL;
+	assert(owrt_ubus_exec_action(&host, &nd, &act) == ZMESH_OK);
+	assert(p->pending_act && p->next_allowed_ms == 3500ULL);
+	act.kind = ZMESH_ACT_SYNC_NR;
+	assert(owrt_ubus_exec_action(&host, &nd, &act) == ZMESH_OK);
+	assert(p->pending_nr_sync && p->next_allowed_ms == 3500ULL);
+	assert(pick_next_step(p, OWRT_STEP_IDLE) == OWRT_STEP_UCI_CONFIRM);
+	wipe_peer(p);
+}
+
 int main(void)
 {
+	test_owrt_cli_status();
+	test_owrt_act_waits_for_confirm();
+	test_owrt_inflight_btm();
 	test_m4_r1_r2_seven_protocol_matrix();
 	test_m4_r3_r4_backoff_hysteresis_and_killswitch();
 	{
@@ -1458,6 +1745,7 @@ int main(void)
 		test_beacon_many_channels(eng);
 		test_bounce_lock(eng);
 		test_client_pins(eng);
+		test_btm_capability_known_gate(eng);
 		test_anti_pingpong_and_662e1e4_hardening(eng);
 		free(eng);
 	}

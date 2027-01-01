@@ -28,6 +28,10 @@
 #include "zmesh_backend_qwrt.h"
 
 #include <assert.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -436,6 +440,30 @@ static void test_sta_telemetry_parser(void)
 	assert(zmesh_qwrt_calibrate_rssi(38, false) == -57); /* 38 - 95 = -57 dBm */
 	assert(zmesh_qwrt_rssi_to_rcpi(-57) == 106U);
 
+	/* Unit-check STA_CAPS inputs parsed from wlanconfig: mode string and
+	 * the continuation capability line ("BRP BRA BRT" = 11k beacon reports). */
+	{
+		static const char wl_txt[] =
+			"ADDR               AID CHAN TXRATE RXRATE RSSI MINRSSI MAXRSSI IDLE  TXSEQ  RXSEQ  CAPS XCAPS ACAPS     ERP    STATE MAXRATE(DOT11) HTCAPS   VHTCAPS ASSOCTIME    IEs   MODE RXNSS TXNSS                   PSMODE\n"
+			"3c:06:30:4e:98:2f    1  161 1201M   1201M  -56     -59     -52    0      0   65535   EPR   BOI NULL    0          b        1201000            AWPS              gG 00:32:26     RSN WME IEEE80211_MODE_11AXA_HE80  2 2   1  \n"
+			"      LM BRP BRA BRT \n"
+			" RSSI is combined over chains in dBm\n"
+			"4c:c6:4c:9d:9e:b5    2  161  81M    108M  -77     -81     -74    1      0   65535  EPsR     E NULL    0          b         150000            WPSM           2gGsS 00:24:26     RSN WME IEEE80211_MODE_11NA_HT40  1 1   0  \n"
+			"      \n";
+		struct zmesh_sta_metric_ir caps_st[4];
+		const uint8_t caps_bss[6] = { 0x02, 0, 0, 0, 0, 0x54 };
+		size_t ccnt;
+
+		ccnt = zmesh_qwrt_parse_wlanconfig_sta(wl_txt, "wl0", caps_bss, 1U,
+						      caps_st, 4U);
+		assert(ccnt == 2U);
+		assert(caps_st[0].wifi_gen == 6U && caps_st[0].rrm_capable);
+		assert(caps_st[0].btm_capable == false); /* filled from hostapd STA dump */
+		assert(caps_st[0].tx_mbps == 1201U && caps_st[0].rssi_dbm == -56);
+		assert(caps_st[1].wifi_gen == 4U && !caps_st[1].rrm_capable);
+		assert(caps_st[1].tx_mbps == 81U && caps_st[1].rx_mbps == 108U);
+	}
+
 	assert(ops->collect_stas(stas, 16U, &scnt) == ZMESH_OK);
 	assert(scnt == 3U);
 
@@ -718,6 +746,58 @@ static void test_btm_acl_ecm_flush_and_4addr_bsta(void)
 	cmds = read_rel_static("/tmp/cmd.log");
 	assert(strstr(cmds, "bss_tm_req aa:bb:cc:11:22:01 neighbor=06:03:7f:99:88:77,0x1f,125,149,9") != NULL);
 
+	/* A bare NR between two preferences must not gain a trailing comma. */
+	roam.cand_count = 3U;
+	strcpy(roam.cand_nr_hex[0], "06037f998877865800007c950e0301ff");
+	strcpy(roam.cand_nr_hex[1], "06037f9988788648000051060e");
+	strcpy(roam.cand_nr_hex[2], "06037f9988798e5c000073240e030100");
+	assert(ops->send_btm(&roam, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	cmds = read_rel_static("/tmp/cmd.log");
+	assert(strstr(cmds, "bss_tm_req aa:bb:cc:11:22:01"
+			    " neighbor=06:03:7f:99:88:77,0x00005886,124,149,14,0301ff"
+			    " neighbor=06:03:7f:99:88:78,0x00004886,81,6,14"
+			    " neighbor=06:03:7f:99:88:79,0x00005c8e,115,36,14,030100"
+			    " disassoc_imminent=1") != NULL);
+
+	/* Do not silently steer to a partial list or to dst_bssid on bad input. */
+	{
+		static const char *const bad[] = {
+			"06037f9988788648000051060",
+			"06037f9988788648000051060x",
+			"06037f9988788648000051060e0301",
+			"06037f9988788648000051060e0401ff",
+			"06037f9988788648000051060e0302ff",
+			"06037f9988788648000051060e0301zz",
+			"06037f9988788648000051060e0301ff0"
+		};
+		size_t i;
+
+		clear_cmd_log();
+		roam.cand_count = ZMESH_MAX_BTM_CANDS + 1U;
+		assert(ops->send_btm(&roam, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+		assert(strcmp(log_buf, "qwrt: invalid BTM request") == 0);
+		assert(ops->send_btm(NULL, NULL, 0U) == ZMESH_ERR_INVAL);
+		roam.cand_count = 2U;
+		for (i = 0U; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+			strcpy(roam.cand_nr_hex[1], bad[i]);
+			strcpy(log_buf, "stale BTM log");
+			assert(ops->send_btm(&roam, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+			assert(strcmp(log_buf, "qwrt: invalid BTM candidate") == 0);
+		}
+		roam.cand_count = 1U;
+		memset(roam.cand_nr_hex[0], 'a', sizeof(roam.cand_nr_hex[0]));
+		strcpy(log_buf, "stale BTM log");
+		assert(ops->send_btm(&roam, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+		assert(strcmp(log_buf, "qwrt: invalid BTM candidate") == 0);
+		strcpy(log_buf, "xy");
+		assert(ops->send_btm(&roam, log_buf, 0U) == ZMESH_ERR_INVAL);
+		assert(strcmp(log_buf, "xy") == 0);
+		assert(ops->send_btm(&roam, log_buf, 1U) == ZMESH_ERR_INVAL);
+		assert(log_buf[0] == '\0' && log_buf[1] == 'y');
+		assert(read_rel_static("/tmp/cmd.log")[0] == '\0');
+		roam.cand_count = 0U;
+	}
+
 	/* 2. Fallback BTM via QSDK wifitool sendbstmreq_target when hostapd_cli is absent */
 	(void)snprintf(cli_path, sizeof(cli_path), "%s/usr/sbin/hostapd_cli", g_root);
 	assert(chmod(cli_path, 0644) == 0);
@@ -725,6 +805,18 @@ static void test_btm_acl_ecm_flush_and_4addr_bsta(void)
 	assert(chmod(cli_path, 0755) == 0);
 	cmds = read_rel_static("/tmp/cmd.log");
 	assert(strstr(cmds, "wifitool ath0 sendbstmreq_target aa:bb:cc:11:22:01") != NULL);
+
+	/* A hostapd_cli FAIL with exit 0 and no wifitool must replace the previous success. */
+	clear_cmd_log();
+	write_rel("/tmp/force_hostapd_fail", "1\n", 0644);
+	(void)snprintf(cli_path, sizeof(cli_path), "%s/usr/sbin/wifitool", g_root);
+	assert(chmod(cli_path, 0644) == 0);
+	assert(ops->send_btm(&roam, log_buf, sizeof(log_buf)) == ZMESH_ERR_UNSUPPORTED);
+	assert(strcmp(log_buf, "qwrt: BTM send failed or unavailable") == 0);
+	assert(strstr(read_rel_static("/tmp/cmd.log"), "bss_tm_req") != NULL);
+	assert(chmod(cli_path, 0755) == 0);
+	(void)snprintf(cli_path, sizeof(cli_path), "%s/tmp/force_hostapd_fail", g_root);
+	assert(unlink(cli_path) == 0);
 
 	/* 3. 0x8016 Association Control (maccmd 2 + addmac / delmac, ZERO kickmac!) */
 	assert(ops->assoc_ctrl(sta_mac, "ath0", true, log_buf, sizeof(log_buf)) == ZMESH_OK);
@@ -764,6 +856,169 @@ static void test_btm_acl_ecm_flush_and_4addr_bsta(void)
 	printf("[PASS] T7: 802.11v BTM + wifitool fallback, 0x8016 ACL, NSS/ECM defunct_all & 4addr bSTA verified\n");
 }
 
+/* External review regression: P1-1 (2PC UCI_CHANGED on radio_cfg) and
+ * P1-2 (SUB_RADIO_CTRL disabled=false must re-enable, not only disable). */
+static void test_review_radio_cfg_re_enable_and_2pc(void)
+{
+	const struct zmesh_agent_backend_ops *ops = zmesh_agent_backend_qwrt_qcom_ops();
+	struct zmesh_intent_ir intent;
+	char log_buf[160];
+	const char *cmds;
+
+	{
+		char p[256];
+
+		(void)snprintf(p, sizeof(p), "%s/tmp/force_uci_commit_fail", g_root);
+		(void)unlink(p); /* T4 left the forced UCI commit failure armed */
+	}
+	zmesh_qwrt_set_options(false, true, ZMESH_QWRT_DEADMAN_DISABLE, "br-lan");
+	memset(&intent, 0, sizeof(intent));
+	intent.tx_id = 77U;
+	(void)snprintf(intent.ssid, sizeof(intent.ssid), "ZMesh-QWRT-Review");
+	(void)snprintf(intent.passphrase, sizeof(intent.passphrase), "ReviewPass%04u", 77U);
+	intent.akm_mask = ZMESH_AKM_PSK2_SAE;
+	assert(ops->apply_intent(&intent, log_buf, sizeof(log_buf)) == ZMESH_OK);
+
+	/* apply_intent already created tx_77/UCI_CHANGED: drop the marker so the
+	 * radio_cfg path below must re-create it through mark_tx_uci_changed(). */
+	{
+		char p[256];
+
+		(void)snprintf(p, sizeof(p), "%s/tmp/zmesh-agent/tx_77/UCI_CHANGED", g_root);
+		(void)unlink(p);
+	}
+	assert(read_rel_static("/tmp/zmesh-agent/tx_77/UCI_CHANGED")[0] == '\0');
+
+	clear_cmd_log();
+	assert(ops->apply_radio_cfg(0U, 0U, 0, NULL, false,
+				    log_buf, sizeof(log_buf)) == ZMESH_OK);
+	cmds = read_rel_static("/tmp/cmd.log");
+	assert(strstr(cmds, "uci set wireless.") != NULL &&
+	       strstr(cmds, ".disabled=0") != NULL);
+	assert(strstr(cmds, "uci commit wireless") != NULL);
+	assert(read_rel_static("/tmp/zmesh-agent/tx_77/UCI_CHANGED")[0] != '\0');
+
+	/* Implicit M2 re-enable: upstream ZWRT omits ZMESH_SET_DISABLED when enabling */
+	{
+		struct zmesh_intent_ir en_intent;
+		char net_old[256], net_bak[256], sock_old[256], sock_bak[256];
+
+		write_rel("/etc/config/wireless",
+			  "config wifi-device 'wifi1'\n"
+			  "\toption type 'qcawificfg80211'\n"
+			  "\toption hwmode '11axg'\n"
+			  "\toption channel '1'\n"
+			  "\toption disabled '1'\n"
+			  "config wifi-iface 'ath1'\n"
+			  "\toption device 'wifi1'\n"
+			  "\toption mode 'ap'\n"
+			  "\toption ifname 'ath1'\n"
+			  "\toption disabled '1'\n", 0644);
+		(void)snprintf(net_old, sizeof(net_old), "%s/sys/class/net/ath1", g_root);
+		(void)snprintf(net_bak, sizeof(net_bak), "%s/tmp/ath1.off", g_root);
+		(void)snprintf(sock_old, sizeof(sock_old), "%s/var/run/hostapd-wifi1/ath1", g_root);
+		(void)snprintf(sock_bak, sizeof(sock_bak), "%s/var/run/hostapd-wifi1/ath1.off", g_root);
+		assert(rename(net_old, net_bak) == 0);
+		(void)rename(sock_old, sock_bak);
+		memset(&en_intent, 0, sizeof(en_intent));
+		en_intent.tx_id = 78U;
+		(void)snprintf(en_intent.ssid, sizeof(en_intent.ssid), "ZMesh-QWRT-Review");
+		(void)snprintf(en_intent.passphrase, sizeof(en_intent.passphrase), "ReviewPass%04u", 78U);
+		en_intent.akm_mask = ZMESH_AKM_PSK2_SAE;
+		en_intent.band_mask = 0x01U;
+		en_intent.radio_cfg.present = true;
+		en_intent.radio_cfg.count = 0U;
+		clear_cmd_log();
+		assert(ops->apply_intent(&en_intent, log_buf, sizeof(log_buf)) == ZMESH_OK);
+		cmds = read_rel_static("/tmp/cmd.log");
+		assert(strstr(cmds, "uci set wireless.wifi1.disabled=0") != NULL);
+		assert(rename(net_bak, net_old) == 0);
+		(void)rename(sock_bak, sock_old);
+	}
+
+	zmesh_qwrt_set_options(false, false, ZMESH_QWRT_DEADMAN_DISABLE, "br-lan");
+	printf("[PASS] T8: review P1-1 UCI_CHANGED + P1-2 radio re-enable via SUB_RADIO_CTRL verified\n");
+}
+
+
+struct qwrt_deauth_srv {
+	int      fd;
+	volatile int stop;
+	bool     reject_tx0;
+	unsigned tx0_cnt;
+	unsigned plain_cnt;
+};
+
+static void *qwrt_deauth_srv_thread(void *arg)
+{
+	struct qwrt_deauth_srv *s = (struct qwrt_deauth_srv *)arg;
+	char buf[256];
+
+	while (!s->stop) {
+		struct pollfd pfd = { .fd = s->fd, .events = POLLIN };
+		struct sockaddr_un peer;
+		socklen_t plen = (socklen_t)sizeof(peer);
+		ssize_t n;
+
+		if (poll(&pfd, 1, 50) <= 0)
+			continue;
+		n = recvfrom(s->fd, buf, sizeof(buf) - 1U, 0, (struct sockaddr *)&peer, &plen);
+		if (n <= 0)
+			continue;
+		buf[n] = '\0';
+		if (strncmp(buf, "DEAUTHENTICATE ", 15U) == 0) {
+			if (strstr(buf, "tx=0") != NULL) {
+				s->tx0_cnt++;
+				if (s->reject_tx0) {
+					(void)sendto(s->fd, "FAIL\n", 5U, 0, (struct sockaddr *)&peer, plen);
+					continue;
+				}
+			} else {
+				s->plain_cnt++;
+			}
+			(void)sendto(s->fd, "OK\n", 3U, 0, (struct sockaddr *)&peer, plen);
+		} else {
+			(void)sendto(s->fd, "OK\n", 3U, 0, (struct sockaddr *)&peer, plen);
+		}
+	}
+	return NULL;
+}
+
+static void test_qwrt_roam_flush_deauth_and_kickmac(void)
+{
+	const struct zmesh_agent_backend_ops *ops = zmesh_agent_backend_qwrt_qcom_ops();
+	uint8_t sta_mac[6] = { 0x46, 0x53, 0x1F, 0x64, 0x65, 0x33 };
+	char sock_dir[256], sock_path[280], log_buf[160];
+	struct sockaddr_un su;
+	struct qwrt_deauth_srv srv;
+	pthread_t th;
+
+	(void)snprintf(sock_dir, sizeof(sock_dir), "%s/var/run/hostapd-wifi0", g_root);
+	(void)mkdir(sock_dir, 0755);
+	(void)snprintf(sock_path, sizeof(sock_path), "%s/ath0", sock_dir);
+	(void)unlink(sock_path);
+
+	memset(&srv, 0, sizeof(srv));
+	srv.fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+	assert(srv.fd >= 0);
+	memset(&su, 0, sizeof(su));
+	su.sun_family = AF_UNIX;
+	assert((size_t)snprintf(su.sun_path, sizeof(su.sun_path), "%s", sock_path) < sizeof(su.sun_path));
+	assert(bind(srv.fd, (struct sockaddr *)&su, (socklen_t)sizeof(su)) == 0);
+	assert(pthread_create(&th, NULL, qwrt_deauth_srv_thread, &srv) == 0);
+
+	clear_cmd_log();
+	assert(ops->flush_sta(sta_mac, "ath0", log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(srv.tx0_cnt == 0U && srv.plain_cnt == 1U);
+	assert(strstr(read_rel_static("/tmp/cmd.log"), "cfg80211tool ath0 kickmac 46:53:1f:64:65:33") != NULL);
+
+	srv.stop = 1;
+	pthread_join(th, NULL);
+	close(srv.fd);
+	(void)unlink(sock_path);
+	printf("[PASS] T9: qwrt_roam_flush sends plain DEAUTHENTICATE + cfg80211tool kickmac\n");
+}
+
 int main(void)
 {
 	char cleanup_cmd[224];
@@ -777,10 +1032,25 @@ int main(void)
 	test_real_detached_2pc_deadman();
 	test_failed_apply_then_retry();
 	test_btm_acl_ecm_flush_and_4addr_bsta();
+	test_review_radio_cfg_re_enable_and_2pc();
+	test_qwrt_roam_flush_deauth_and_kickmac();
 
 	/* Clean temporary twin root */
 	(void)snprintf(cleanup_cmd, sizeof(cleanup_cmd), "rm -rf \"%s\"", g_root);
 	(void)system(cleanup_cmd);
+	/* FT AKM selector parser checks */
+	assert(zmesh_qwrt_akm_is_ft("00-0f-ac-3"));
+	assert(zmesh_qwrt_akm_is_ft("00-0f-ac-4"));
+	assert(zmesh_qwrt_akm_is_ft("00-0f-ac-9\n"));
+	assert(zmesh_qwrt_akm_is_ft("00-0F-AC-13"));
+	assert(zmesh_qwrt_akm_is_ft("00-0f-ac-19"));
+	assert(zmesh_qwrt_akm_is_ft("00-0f-ac-22"));
+	assert(zmesh_qwrt_akm_is_ft("00-0f-ac-23"));
+	assert(!zmesh_qwrt_akm_is_ft("00-0f-ac-2"));
+	assert(!zmesh_qwrt_akm_is_ft("00-0f-ac-8"));
+	assert(!zmesh_qwrt_akm_is_ft("00-0f-ac-99"));
+	assert(!zmesh_qwrt_akm_is_ft(""));
+
 	printf("[PASS] All Stage Q2 qwrt-qcom digital-twin & counter-proof tests passed!\n");
 	return 0;
 }

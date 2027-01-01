@@ -1255,13 +1255,13 @@ static bool radio_has_chan(const struct zmesh_radio_ir *r, uint8_t ch, uint8_t s
 }
 
 /* From the channels, modes and power limit of the radio; unknown: no TLV */
-static void put_radio_caps_live(struct zmesh_cmdu_writer *w, const struct zmesh_radio_ir *r)
+static bool put_radio_caps_live(struct zmesh_cmdu_writer *w, const struct zmesh_radio_ir *r)
 {
 	uint8_t rcap[128];
 	size_t off = 8U, i, k;
 
 	if (r->chans == 0U || r->modes == 0U || r->max_txpower <= 0)
-		return;
+		return false;
 	memset(rcap, 0, sizeof(rcap));
 	memcpy(rcap, r->ruid, 6U);
 	rcap[6] = 4U; /* max BSS */
@@ -1292,8 +1292,10 @@ static void put_radio_caps_live(struct zmesh_cmdu_writer *w, const struct zmesh_
 		}
 		rcap[7]++;
 	}
-	if (rcap[7] > 0U)
-		(void)zmesh_cmdu_put_tlv(w, ZMESH_TLV_AP_RADIO_BASIC_CAPS, rcap, (uint16_t)off);
+	if (rcap[7] == 0U)
+		return false;
+	(void)zmesh_cmdu_put_tlv(w, ZMESH_TLV_AP_RADIO_BASIC_CAPS, rcap, (uint16_t)off);
+	return true;
 }
 
 /* The backend knows neither channels nor power limits: by band and width */
@@ -1348,10 +1350,11 @@ static void put_radio_caps(struct zmesh_cmdu_writer *w, const struct zmesh_radio
 {
 	if (r->aux_iot || zmesh_mac_is_zero(r->ruid))
 		return;
-	if ((r->valid & ZMESH_RV_STATE) != 0U)
-		put_radio_caps_live(w, r);
-	else
-		put_radio_caps_band(w, r);
+	/* Backends without channel map / mode / power limit (e.g. QWRT probing
+	 * iw but no cfg80211tool map) still report band-based capabilities. */
+	if ((r->valid & ZMESH_RV_STATE) != 0U && put_radio_caps_live(w, r))
+		return;
+	put_radio_caps_band(w, r);
 }
 
 zmesh_err_t zmesh_1905_build_ap_cap_report(uint8_t *buf, size_t cap, size_t *out_len,
@@ -1441,7 +1444,8 @@ zmesh_err_t zmesh_1905_build_oper_chan_report(uint8_t *buf, size_t cap, size_t *
  * the optional parallel vector and EOM, must fit without fragmentation. */
 static void put_sta_metrics(struct zmesh_cmdu_writer *w,
 			    const struct zmesh_sta_metric_ir *stas, size_t count,
-			    const uint8_t filter[6], size_t *next, uint8_t missing_rcpi)
+			    const uint8_t filter[6], size_t *next, uint8_t missing_rcpi,
+			    uint8_t extra_sta_caps)
 {
 	uint8_t caps[ZMESH_MAX_AGENT_STAS];
 	bool have_caps = false;
@@ -1467,6 +1471,10 @@ static void put_sta_metrics(struct zmesh_cmdu_writer *w,
 			data |= ZMESH_STA_RRM;
 		if (s->btm_capable)
 			data |= ZMESH_STA_BTM;
+		if ((extra_sta_caps & ZMESH_STA_FT) != 0U && s->ft_capable)
+			data |= ZMESH_STA_FT;
+		if ((extra_sta_caps & ZMESH_STA_BTM_KNOWN) != 0U && s->btm_cap_known)
+			data |= ZMESH_STA_BTM_KNOWN;
 		need = w->len + 3U + sizeof(slm) + 3U;
 		if (need > w->cap)
 			break;
@@ -1495,10 +1503,11 @@ static void put_sta_metrics(struct zmesh_cmdu_writer *w,
 		*next = (i < count) ? (start + i) % count : 0U;
 }
 
-zmesh_err_t zmesh_1905_build_sta_metrics_resp(uint8_t *buf, size_t cap, size_t *out_len,
-					      uint16_t mid,
-					      const struct zmesh_sta_metric_ir *stas,
-					      size_t sta_count, const uint8_t filter[6])
+zmesh_err_t zmesh_1905_build_sta_metrics_resp_ex(uint8_t *buf, size_t cap, size_t *out_len,
+						 uint16_t mid,
+						 const struct zmesh_sta_metric_ir *stas,
+						 size_t sta_count, const uint8_t filter[6],
+						 uint8_t extra_sta_caps)
 {
 	static size_t next_sta;
 	struct zmesh_cmdu_writer w;
@@ -1507,16 +1516,26 @@ zmesh_err_t zmesh_1905_build_sta_metrics_resp(uint8_t *buf, size_t cap, size_t *
 		cap = ZMESH_1905_MTU;
 	zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_ASSOC_STA_METRICS_R, mid,
 			ZMESH_1905_FLAG_LAST_FRAG);
-	put_sta_metrics(&w, stas, sta_count, filter, &next_sta, 120U);
+	put_sta_metrics(&w, stas, sta_count, filter, &next_sta, 120U, extra_sta_caps);
 	return zmesh_cmdu_finish(&w, out_len);
 }
 
-zmesh_err_t zmesh_1905_build_ap_metrics_resp(uint8_t *buf, size_t cap, size_t *out_len,
-					     uint16_t mid,
-					     const struct zmesh_radio_ir *radios,
-					     size_t radio_count,
-					     const struct zmesh_sta_metric_ir *stas,
-					     size_t sta_count)
+zmesh_err_t zmesh_1905_build_sta_metrics_resp(uint8_t *buf, size_t cap, size_t *out_len,
+					      uint16_t mid,
+					      const struct zmesh_sta_metric_ir *stas,
+					      size_t sta_count, const uint8_t filter[6])
+{
+	return zmesh_1905_build_sta_metrics_resp_ex(buf, cap, out_len, mid, stas,
+						    sta_count, filter, 0U);
+}
+
+zmesh_err_t zmesh_1905_build_ap_metrics_resp_ex(uint8_t *buf, size_t cap, size_t *out_len,
+						uint16_t mid,
+						const struct zmesh_radio_ir *radios,
+						size_t radio_count,
+						const struct zmesh_sta_metric_ir *stas,
+						size_t sta_count,
+						uint8_t extra_sta_caps)
 {
 	static size_t next_sta;
 	struct zmesh_cmdu_writer w;
@@ -1553,8 +1572,19 @@ zmesh_err_t zmesh_1905_build_ap_metrics_resp(uint8_t *buf, size_t cap, size_t *o
 		(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AP_METRICS, apm, 13U);
 	}
 
-	put_sta_metrics(&w, stas, sta_count, NULL, &next_sta, 255U);
+	put_sta_metrics(&w, stas, sta_count, NULL, &next_sta, 255U, extra_sta_caps);
 	return zmesh_cmdu_finish(&w, out_len);
+}
+
+zmesh_err_t zmesh_1905_build_ap_metrics_resp(uint8_t *buf, size_t cap, size_t *out_len,
+					     uint16_t mid,
+					     const struct zmesh_radio_ir *radios,
+					     size_t radio_count,
+					     const struct zmesh_sta_metric_ir *stas,
+					     size_t sta_count)
+{
+	return zmesh_1905_build_ap_metrics_resp_ex(buf, cap, out_len, mid, radios,
+						   radio_count, stas, sta_count, 0U);
 }
 
 zmesh_err_t zmesh_1905_build_autocfg_search(uint8_t *buf, size_t cap, size_t *out_len,
@@ -2553,13 +2583,18 @@ size_t zmesh_build_11k_nr_body(const uint8_t bssid[6], uint8_t band, uint8_t ch,
 	if (!bssid || ch == 0U)
 		return 0U;
 
-	info = 0x00000002U | 0x00000004U | 0x00000800U | 0x00020000U;
+	/* Neighbor Report BSSID Information, as in hostapd NEI_REP_BSSID_INFO_*.
+	 * Reachability unknown, same security policy, radio measurement.
+	 * HE is bit 14. The input does not establish EHT (bit 21). */
+	info = 2U | (1U << 2) | (1U << 7);
+	if (band == 0U || band == 1U)
+		info |= 1U << 11; /* HT */
 	if (band == 1U)
-		info |= 0x00040000U;
+		info |= 1U << 12; /* VHT */
 	if (is_he)
-		info |= 0x00200000U;
+		info |= 1U << 14;
 	if (is_11r)
-		info |= (0x00000008U | 0x00010000U);
+		info |= (1U << 3) | (1U << 10); /* Key scope and mobility domain */
 
 	memcpy(raw, bssid, 6U);
 	raw[6]  = (uint8_t)(info & 0xFFU);
@@ -2568,7 +2603,7 @@ size_t zmesh_build_11k_nr_body(const uint8_t bssid[6], uint8_t band, uint8_t ch,
 	raw[9]  = (uint8_t)((info >> 24) & 0xFFU);
 	raw[10] = zmesh_calc_global_opclass(band, ch, bw_mhz);
 	raw[11] = ch;
-	raw[12] = is_he ? 14U : ((band == 1U) ? 9U : 7U);
+	raw[12] = is_he ? 14U : (band == 1U ? 9U : (band == 0U ? 7U : 0U));
 	if (with_pref) {
 		raw[13] = 0x03U;
 		raw[14] = 0x01U;
